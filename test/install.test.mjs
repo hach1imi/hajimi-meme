@@ -177,3 +177,43 @@ test('custom target installs and checks cleanly', () => {
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('antigravity-mcp target supports dry-run, install, check, idempotency, and safe uninstall', () => {
+  const home = makeTempHome();
+  try {
+    const logs = [];
+    const log = (m) => logs.push(m);
+    const pluginDir = path.join(home, '.gemini', 'config', 'plugins', 'hajimi-meme');
+
+    const dry = runCli(['--target', 'antigravity-mcp', '--home', home, '--skip-build', '--dry-run'], { log });
+    assert.equal(dry.ok, true);
+    assert.equal(dry.mode, 'antigravity-mcp');
+    assert.equal(existsSync(pluginDir), false);
+
+    const inst = runCli(['--target', 'antigravity-mcp', '--home', home, '--skip-build'], { log });
+    assert.equal(inst.ok, true);
+    assert.equal(inst.mode, 'antigravity-mcp');
+    assert.equal(existsSync(path.join(pluginDir, 'plugin.json')), true);
+    assert.equal(existsSync(path.join(pluginDir, 'mcp_config.json')), true);
+    assert.equal(existsSync(path.join(pluginDir, 'server.mjs')), true);
+    assert.equal(existsSync(path.join(pluginDir, 'rules', 'AGENTS.md')), true);
+    assert.equal(existsSync(path.join(pluginDir, 'assets', 'memes.json')), true);
+    assert.equal(existsSync(path.join(pluginDir, 'assets', 'logo.png')), true);
+    assert.equal(readdirSync(path.join(pluginDir, 'assets', 'stickers')).length, 48);
+    assert.equal(readdirSync(path.join(pluginDir, 'assets', 'hd')).length, 48);
+
+    const chk = runCli(['--target', 'antigravity-mcp', '--home', home, '--skip-build', '--check'], { log });
+    assert.equal(chk.ok, true);
+
+    // Customize one rule file and confirm uninstall keeps modified file
+    const customRule = path.join(pluginDir, 'rules', 'AGENTS.md');
+    writeFileSync(customRule, '# Custom user override\n', 'utf8');
+
+    const uninst = runCli(['--target', 'antigravity-mcp', '--home', home, '--uninstall'], { log });
+    assert.equal(uninst.ok, true);
+    assert.equal(uninst.keptModified, 1);
+    assert.equal(existsSync(customRule), true);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});

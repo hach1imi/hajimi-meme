@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Zero-dependency installer for Hajimi Meme (Node.js 18+).
 // Supports Antigravity (auto-detects agy-meme vs native rules), Codex, and custom agents.
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   copyFileSync,
@@ -164,12 +165,14 @@ export function parseArgs(argv) {
     uninstall: false,
     forceNative: false,
     allowOverride: false,
+    skipBuild: false,
     help: false,
     home: os.homedir(),
     codexHome: process.env.CODEX_HOME || '',
     rulesFile: '',
     stickersDir: '',
     packsDir: '',
+    pluginsDir: '',
     configFile: '',
   };
 
@@ -201,6 +204,12 @@ export function parseArgs(argv) {
         break;
       case '--allow-override':
         opts.allowOverride = true;
+        break;
+      case '--skip-build':
+        opts.skipBuild = true;
+        break;
+      case '--plugins-dir':
+        opts.pluginsDir = path.resolve(next());
         break;
       case '--home':
         opts.home = path.resolve(next());
@@ -266,6 +275,14 @@ export function resolvePlan(opts) {
     };
   }
 
+  if (mode === 'antigravity-mcp') {
+    const pluginsDir = opts.pluginsDir || path.join(geminiDir, 'config', 'plugins');
+    return {
+      mode: 'antigravity-mcp',
+      pluginDestDir: path.join(pluginsDir, PACK_ID),
+    };
+  }
+
   if (mode === 'antigravity-native') {
     const stickersDir = opts.stickersDir || path.join(geminiDir, 'hajimi-meme');
     const rulesFile = opts.rulesFile || path.join(geminiDir, 'config', 'AGENTS.md');
@@ -303,7 +320,7 @@ export function resolvePlan(opts) {
   }
 
   throw new Error(
-    `Unsupported --target "${opts.target}". Expected: auto, antigravity, antigravity-native, agy-meme, codex, custom`
+    `Unsupported --target "${opts.target}". Expected: auto, antigravity, antigravity-mcp, antigravity-native, agy-meme, codex, custom`
   );
 }
 
@@ -573,6 +590,126 @@ function runAgyMemeUninstall(plan, opts, repoRoot, log) {
   return { ok: true, mode: 'agy-meme', removedFiles, keptModified, updatedConfig, backupPath };
 }
 
+function getMcpPluginFileMap(repoRoot) {
+  const tplDir = path.join(repoRoot, 'plugins', 'antigravity-mcp-app');
+  const stickers = listRepoStickers(repoRoot);
+  const map = [];
+  for (const rel of listFilesRecursive(tplDir)) {
+    const norm = rel.replace(/\\/g, '/');
+    if (norm.startsWith('node_modules/') || norm.startsWith('dist/') || norm.startsWith('assets/')) continue;
+    map.push([path.join(tplDir, rel), rel]);
+  }
+  for (const file of stickers) {
+    map.push([path.join(repoRoot, 'stickers', file), path.join('assets', 'stickers', file)]);
+    map.push([path.join(repoRoot, 'hd', file), path.join('assets', 'hd', file)]);
+  }
+  map.push([path.join(repoRoot, 'packs', PACK_ID, 'memes.json'), path.join('assets', 'memes.json')]);
+  map.push([path.join(repoRoot, 'hd', 'party.png'), path.join('assets', 'logo.png')]);
+  return map;
+}
+
+function runCommandOrThrow(cmd, args, cwd) {
+  const res =
+    process.platform === 'win32' && cmd === 'npm'
+      ? spawnSync('cmd.exe', ['/d', '/s', '/c', `npm.cmd ${args.join(' ')}`], { cwd, encoding: 'utf8' })
+      : spawnSync(cmd, args, { cwd, encoding: 'utf8' });
+  if (res.error) throw res.error;
+  if (res.status !== 0) {
+    throw new Error(`${cmd} ${args.join(' ')} failed (${res.status}): ${(res.stderr || res.stdout || '').trim()}`);
+  }
+}
+
+function runAntigravityMcpInstall(plan, opts, repoRoot, log) {
+  const fileMap = getMcpPluginFileMap(repoRoot);
+  log('目标模式: antigravity-mcp (Antigravity 2.0 原生 MCP App 插件，零改 app.asar)');
+  log(`插件目录: ${plan.pluginDestDir} (${fileMap.length} 个模板与素材文件)`);
+  log(`构建步骤: ${opts.skipBuild ? '已跳过 (--skip-build)' : 'npm install && node build-ui.mjs'}`);
+
+  if (opts.dryRun) {
+    log('[dry-run] 未写入任何文件。');
+    return { ok: true, mode: 'antigravity-mcp', dryRun: true, fileCount: fileMap.length };
+  }
+
+  for (const [src, rel] of fileMap) {
+    const dest = path.join(plan.pluginDestDir, rel);
+    mkdirSync(path.dirname(dest), { recursive: true });
+    copyFileSync(src, dest);
+  }
+
+  if (!opts.skipBuild) {
+    runCommandOrThrow('npm', ['install', '--no-audit', '--no-fund'], plan.pluginDestDir);
+    runCommandOrThrow('node', ['build-ui.mjs'], plan.pluginDestDir);
+  }
+
+  log(`安装完成: 已部署 Antigravity 原生 MCP App 插件到 ${plan.pluginDestDir}`);
+  return { ok: true, mode: 'antigravity-mcp', pluginDestDir: plan.pluginDestDir, fileCount: fileMap.length };
+}
+
+function runAntigravityMcpCheck(plan, opts, repoRoot, log) {
+  const fileMap = getMcpPluginFileMap(repoRoot);
+  const errors = [];
+
+  if (!existsSync(plan.pluginDestDir)) {
+    errors.push(`缺少插件目录: ${plan.pluginDestDir}`);
+  } else {
+    for (const [src, rel] of fileMap) {
+      const dest = path.join(plan.pluginDestDir, rel);
+      if (!existsSync(dest)) {
+        errors.push(`缺少文件: ${dest}`);
+      } else if (sha256File(dest) !== sha256File(src)) {
+        errors.push(`文件内容与仓库不一致: ${dest}`);
+      }
+    }
+    if (!opts.skipBuild) {
+      for (const built of ['dist/sticker.html', 'dist/picker.html']) {
+        const bp = path.join(plan.pluginDestDir, built);
+        if (!existsSync(bp) || statSync(bp).size === 0) {
+          errors.push(`缺少构建产物: ${bp}（请在插件目录运行 npm install && node build-ui.mjs）`);
+        }
+      }
+    }
+  }
+
+  if (errors.length) {
+    for (const err of errors) log(`CHECK FAIL: ${err}`);
+    return { ok: false, mode: 'antigravity-mcp', errors };
+  }
+
+  log(`CHECK PASS (antigravity-mcp): ${fileMap.length} 个插件文件${opts.skipBuild ? '' : '与 MCP App UI 构建产物'}校验全部通过。`);
+  return { ok: true, mode: 'antigravity-mcp', errors: [] };
+}
+
+function runAntigravityMcpUninstall(plan, opts, repoRoot, log) {
+  const fileMap = getMcpPluginFileMap(repoRoot);
+  let removedFiles = 0;
+  let keptModified = 0;
+
+  if (existsSync(plan.pluginDestDir)) {
+    for (const [src, rel] of fileMap) {
+      const dest = path.join(plan.pluginDestDir, rel);
+      if (!existsSync(dest)) continue;
+      if (sha256File(dest) === sha256File(src)) {
+        if (!opts.dryRun) rmSync(dest);
+        removedFiles++;
+      } else {
+        keptModified++;
+      }
+    }
+    if (!opts.dryRun) {
+      for (const generated of ['dist', 'node_modules', 'package-lock.json']) {
+        const gp = path.join(plan.pluginDestDir, generated);
+        if (existsSync(gp)) rmSync(gp, { recursive: true, force: true });
+      }
+      pruneEmptyDirs(plan.pluginDestDir);
+    }
+  }
+
+  const prefix = opts.dryRun ? '[dry-run] ' : '';
+  log(`${prefix}卸载模式: antigravity-mcp`);
+  log(`${prefix}移除未修改文件: ${removedFiles} 个，保留自定义修改文件: ${keptModified} 个`);
+  return { ok: true, mode: 'antigravity-mcp', removedFiles, keptModified };
+}
+
 function pruneEmptyDirs(dir) {
   if (!existsSync(dir) || !statSync(dir).isDirectory()) return;
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
@@ -598,6 +735,7 @@ export function runCli(argv = process.argv.slice(2), { repoRoot = REPO_ROOT, log
         'Targets:',
         '  auto                自动检测环境（默认）',
         '  antigravity         Antigravity 桌面端（已装 agy-meme 时自动接入插件，否则配原生规则）',
+        '  antigravity-mcp     Antigravity 2.0 原生 MCP App 插件（免改 app.asar，对话内无边框直出透明贴纸 + 48 宫格面板）',
         '  antigravity-native  强制配置 Antigravity 原生 Markdown 图片规则',
         '  agy-meme            强制安装到 agy-meme 插件目录并启用',
         '  codex               Codex 桌面端（支持 CODEX_HOME，自动检测 AGENTS.override.md）',
@@ -613,6 +751,8 @@ export function runCli(argv = process.argv.slice(2), { repoRoot = REPO_ROOT, log
         '  --stickers-dir <p>  自定义贴纸安装目录',
         '  --packs-dir <path>  自定义 agy-meme 表情包根目录',
         '  --config-file <p>   自定义 agy-meme 配置文件路径',
+        '  --plugins-dir <p>   自定义 Antigravity 插件根目录（默认 ~/.gemini/config/plugins）',
+        '  --skip-build        antigravity-mcp 模式下跳过 npm install 与 UI 打包（用于离线/单元测试）',
         '  --home <path>       覆盖用户主目录（用于测试或隔离安装）',
       ].join('\n')
     );
@@ -620,6 +760,12 @@ export function runCli(argv = process.argv.slice(2), { repoRoot = REPO_ROOT, log
   }
 
   const plan = resolvePlan(opts);
+  if (plan.mode === 'antigravity-mcp') {
+    if (opts.check) return runAntigravityMcpCheck(plan, opts, repoRoot, log);
+    if (opts.uninstall) return runAntigravityMcpUninstall(plan, opts, repoRoot, log);
+    return runAntigravityMcpInstall(plan, opts, repoRoot, log);
+  }
+
   if (plan.mode === 'agy-meme') {
     if (opts.check) return runAgyMemeCheck(plan, repoRoot, log);
     if (opts.uninstall) return runAgyMemeUninstall(plan, opts, repoRoot, log);

@@ -1,0 +1,13 @@
+{
+  "name": "hajimi-meme",
+  "displayName": "哈基米表情包 · Hajimi Meme",
+  "version": "1.0.0",
+  "description": "48 transparent Chibi Hakimi reaction stickers rendered natively inline in Antigravity conversations via MCP Apps, plus an interactive 48-sticker side-pane picker — zero app.asar patching.",
+  "logo": "assets/logo.png",
+  "repository": "https://github.com/Oberitx/hajimi-meme",
+  "suggestedPrompts": [
+    "给我发一张哈基米庆祝表情",
+    "打开哈基米 48 宫格表情面板",
+    "敲代码好累，来一张贴合语境的哈基米贴纸"
+  ]
+}
